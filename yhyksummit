@@ -1,0 +1,379 @@
+--// Auto-Walk Plus (Pathfinding + Obstacle Handling)
+--// Use ONLY on private/test servers. Do NOT use on public servers.
+--// By GPT-5 helper
+
+if game.CoreGui:FindFirstChild("AutoWalkPlusGUI") then
+    game.CoreGui.AutoWalkPlusGUI:Destroy()
+end
+
+local Players = game:GetService("Players")
+local PathfindingService = game:GetService("PathfindingService")
+local Terrain = workspace.Terrain
+local player = Players.LocalPlayer
+
+local gui = Instance.new("ScreenGui", game.CoreGui)
+gui.Name = "AutoWalkPlusGUI"
+
+local frame = Instance.new("Frame", gui)
+frame.Size = UDim2.new(0, 340, 0, 260)
+frame.Position = UDim2.new(0.5, -170, 0.5, -130)
+frame.BackgroundColor3 = Color3.fromRGB(30,30,30)
+frame.BorderSizePixel = 2
+frame.Active = true
+frame.Draggable = true
+
+local title = Instance.new("TextLabel", frame)
+title.Size = UDim2.new(1, -20, 0, 28)
+title.Position = UDim2.new(0, 10, 0, 6)
+title.Text = "Auto-Walk Plus (Path + Obstacle Assist)"
+title.TextColor3 = Color3.fromRGB(255,255,255)
+title.Font = Enum.Font.SourceSansBold
+title.BackgroundTransparency = 1
+title.TextXAlignment = Enum.TextXAlignment.Left
+
+local warn = Instance.new("TextLabel", frame)
+warn.Size = UDim2.new(1, -20, 0, 34)
+warn.Position = UDim2.new(0, 10, 0, 36)
+warn.Text = "⚠️ For private/test servers only. Do NOT use in public servers."
+warn.TextColor3 = Color3.fromRGB(240,200,40)
+warn.TextWrapped = true
+warn.BackgroundTransparency = 1
+warn.Font = Enum.Font.SourceSans
+
+local statusLbl = Instance.new("TextLabel", frame)
+statusLbl.Size = UDim2.new(1, -20, 0, 24)
+statusLbl.Position = UDim2.new(0, 10, 0, 74)
+statusLbl.Text = "Status: Idle"
+statusLbl.TextColor3 = Color3.fromRGB(200,200,200)
+statusLbl.BackgroundTransparency = 1
+statusLbl.Font = Enum.Font.SourceSans
+
+-- controls
+local startBtn = Instance.new("TextButton", frame)
+startBtn.Size = UDim2.new(0.48, -10, 0, 30)
+startBtn.Position = UDim2.new(0.02, 0, 0, 104)
+startBtn.Text = "Start Auto"
+startBtn.Font = Enum.Font.SourceSansBold
+startBtn.TextColor3 = Color3.new(1,1,1)
+startBtn.BackgroundColor3 = Color3.fromRGB(50,150,50)
+
+local stopBtn = Instance.new("TextButton", frame)
+stopBtn.Size = UDim2.new(0.48, -10, 0, 30)
+stopBtn.Position = UDim2.new(0.50, 0, 0, 104)
+stopBtn.Text = "Stop"
+stopBtn.Font = Enum.Font.SourceSansBold
+stopBtn.TextColor3 = Color3.new(1,1,1)
+stopBtn.BackgroundColor3 = Color3.fromRGB(200,50,50)
+
+local manualLabel = Instance.new("TextLabel", frame)
+manualLabel.Size = UDim2.new(1, -20, 0, 20)
+manualLabel.Position = UDim2.new(0, 10, 0, 142)
+manualLabel.Text = "Manual CP (click to go) :"
+manualLabel.TextColor3 = Color3.fromRGB(220,220,220)
+manualLabel.BackgroundTransparency = 1
+manualLabel.Font = Enum.Font.SourceSans
+
+local cpFrame = Instance.new("ScrollingFrame", frame)
+cpFrame.Size = UDim2.new(1, -20, 0, 80)
+cpFrame.Position = UDim2.new(0, 10, 0, 164)
+cpFrame.BackgroundColor3 = Color3.fromRGB(24,24,24)
+cpFrame.BorderSizePixel = 1
+cpFrame.CanvasSize = UDim2.new(0,0,0,0)
+cpFrame.ScrollBarThickness = 6
+
+-- EDIT: isi checkpoints di sini (gunakan koordinat asli)
+local checkpoints = {
+    Vector3.new(-418.4,249.2,787.1),  -- CP1 : Titik awal / Basecamp
+    Vector3.new(-327.7,388.2,526.4),  -- CP2 : Jalan awal tanjakan
+    Vector3.new(293.9,429.8,495.3),  -- CP3 : Pos batu besar
+    Vector3.new(323.8,490.2,364.6),  -- CP4 : Tanjakan curam
+    Vector3.new(233.5,314.2,-144.3),  -- CP5 : Pohon besar / area tengah
+    Vector3.new(-611.7,904.9,-554.5),  -- CP6 : Tebing kecil
+    -- add as many as needed...
+}
+
+-- PARAMETERS: tweak these if needed
+local PREFERRED_WALKSPEED = 22        -- default player is 16; higher = faster
+local PREFERRED_JUMPPOWER = 60        -- higher jump power to handle steps
+local PATH_AGENT = {
+    AgentRadius = 2,
+    AgentHeight = 5,
+    AgentCanJump = true,
+    AgentMaxSlope = 60
+}
+local WAYPOINT_WAIT_TIMEOUT = 4      -- seconds to wait for MoveToFinished before trying obstacle logic
+local STUCK_RECOVERY_TIME = 6        -- seconds of no progress before recovery
+local FALL_Y_THRESHOLD = -50         -- if player falls below this, respawn to last CP
+local STEPNUDGE_DISTANCE = 2.5       -- small forward nudge to step over small obstacles
+local RETURN_TO_LAST_ON_FAIL = true   -- whether to return to last CP if path fails
+
+-- internal state
+local running = false
+local lastReachedIndex = 0
+local humanoidOriginalWalkSpeed
+local humanoidOriginalJumpPower
+
+-- util: get character & humanoid
+local function getChar()
+    local ch = player.Character
+    if ch and ch.Parent then return ch end
+    return nil
+end
+
+local function safeGetHumanoid()
+    local ch = getChar()
+    if not ch then return nil end
+    return ch:FindFirstChildOfClass("Humanoid")
+end
+
+-- helper: simple raycast
+local function raycast(origin, direction, params)
+    return workspace:Raycast(origin, direction, params)
+end
+
+-- helper: small forward nudge to overcome tiny step
+local function smallNudgeForward(root, dirVector)
+    -- attempt small linear movement without teleporting
+    local target = root.Position + dirVector.Unit * STEPNUDGE_DISTANCE
+    -- try MoveTo once
+    local humanoid = safeGetHumanoid()
+    if humanoid and root then
+        humanoid:MoveTo(target)
+        humanoid.MoveToFinished:Wait()
+    end
+end
+
+-- advanced obstacle handling between waypoints
+local function attemptObstacleAssist(root, waypointPos)
+    local humanoid = safeGetHumanoid()
+    if not (humanoid and root) then return false end
+
+    -- 1) if close but cannot reach, try small nudge forward
+    local dir = waypointPos - root.Position
+    if dir.Magnitude < 6 then
+        smallNudgeForward(root, dir)
+        -- after nudge, check distance
+        if (waypointPos - root.Position).Magnitude < 4 then
+            return true
+        end
+    end
+
+    -- 2) try jump + move forward sequence (tries several times)
+    for i = 1, 3 do
+        humanoid.Jump = true
+        humanoid:MoveTo(waypointPos)
+        local ok = humanoid.MoveToFinished:Wait()
+        if ok then return true end
+        task.wait(0.2)
+    end
+
+    -- 3) try to find a nearby alternative point slightly to the left/right
+    local perp = Vector3.new(-dir.Z, 0, dir.X).Unit
+    for _, offset in ipairs({perp * 2, perp * -2, perp * 4, perp * -4}) do
+        local alt = root.Position + dir.Unit * math.min(4, dir.Magnitude) + offset
+        humanoid:MoveTo(alt)
+        if humanoid.MoveToFinished:Wait() then
+            -- compute a path from alt to waypoint
+            local p = PathfindingService:CreatePath(PATH_AGENT)
+            p:ComputeAsync(alt, waypointPos)
+            if p.Status == Enum.PathStatus.Success then
+                for _, wp in ipairs(p:GetWaypoints()) do
+                    if wp.Action == Enum.PathWaypointAction.Jump then humanoid.Jump = true end
+                    humanoid:MoveTo(wp.Position)
+                    humanoid.MoveToFinished:Wait()
+                end
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+-- walk to position using Pathfinding with assisted obstacle strategies
+local function walkToPosition(targetPos, stopIfFlag)
+    local ch = getChar()
+    if not ch then return false end
+    local root = ch:FindFirstChild("HumanoidRootPart")
+    local humanoid = safeGetHumanoid()
+    if not (root and humanoid) then return false end
+
+    -- save original speeds first time
+    if not humanoidOriginalWalkSpeed then
+        humanoidOriginalWalkSpeed = humanoid.WalkSpeed
+    end
+    if not humanoidOriginalJumpPower and humanoid.JumpPower then
+        humanoidOriginalJumpPower = humanoid.JumpPower
+    end
+
+    -- temporarily boost speed & jump to handle obstacles
+    humanoid.WalkSpeed = PREFERRED_WALKSPEED
+    if humanoid.JumpPower then
+        humanoid.JumpPower = PREFERRED_JUMPPOWER
+    else
+        humanoid.JumpHeight = 10
+    end
+    humanoid.AutoRotate = true
+
+    -- compute path
+    local path = PathfindingService:CreatePath(PATH_AGENT)
+    path:ComputeAsync(root.Position, targetPos)
+    if path.Status ~= Enum.PathStatus.Success then
+        -- try a few times if computes fail
+        for retry = 1, 2 do
+            task.wait(0.25)
+            path:ComputeAsync(root.Position, targetPos)
+            if path.Status == Enum.PathStatus.Success then break end
+        end
+    end
+
+    if path.Status == Enum.PathStatus.Success then
+        local waypoints = path:GetWaypoints()
+        local lastProgressTime = tick()
+        for _, wp in ipairs(waypoints) do
+            if stopIfFlag and not stopIfFlag() then
+                humanoid.WalkSpeed = humanoidOriginalWalkSpeed or humanoid.WalkSpeed
+                if humanoid.JumpPower and humanoidOriginalJumpPower then humanoid.JumpPower = humanoidOriginalJumpPower end
+                return false
+            end
+
+            if wp.Action == Enum.PathWaypointAction.Jump then
+                humanoid.Jump = true
+            end
+
+            humanoid:MoveTo(wp.Position)
+            local ok = humanoid.MoveToFinished:Wait()
+
+            if ok then
+                lastProgressTime = tick()
+            else
+                -- attempt obstacle assist
+                local assistOk = attemptObstacleAssist(root, wp.Position)
+                if not assistOk then
+                    -- if assist fails, give up this path
+                    humanoid.WalkSpeed = humanoidOriginalWalkSpeed or humanoid.WalkSpeed
+                    if humanoid.JumpPower and humanoidOriginalJumpPower then humanoid.JumpPower = humanoidOriginalJumpPower end
+                    return false
+                end
+            end
+
+            -- small pause to let physics settle
+            task.wait(0.12)
+        end
+
+        -- reached target via path
+        humanoid.WalkSpeed = humanoidOriginalWalkSpeed or humanoid.WalkSpeed
+        if humanoid.JumpPower and humanoidOriginalJumpPower then humanoid.JumpPower = humanoidOriginalJumpPower end
+        return true
+    else
+        -- path compute failed; try direct approaches (short nudge)
+        local directDir = (targetPos - root.Position)
+        if directDir.Magnitude < 10 then
+            attemptObstacleAssist(root, targetPos)
+        end
+        humanoid.WalkSpeed = humanoidOriginalWalkSpeed or humanoid.WalkSpeed
+        if humanoid.JumpPower and humanoidOriginalJumpPower then humanoid.JumpPower = humanoidOriginalJumpPower end
+        return false
+    end
+end
+
+-- safety: respawn to last CP if fallen far below world
+local function checkFallRecovery()
+    local ch = getChar()
+    if not ch then return end
+    local root = ch:FindFirstChild("HumanoidRootPart")
+    if root and root.Position.Y < FALL_Y_THRESHOLD and lastReachedIndex > 0 then
+        local hum = safeGetHumanoid()
+        if hum then
+            statusLbl.Text = "Detected fall — recovering to last CP "..lastReachedIndex
+            -- teleport small safe restore to last CP (allowed for recovery)
+            local target = checkpoints[lastReachedIndex]
+            if target then
+                local ok, err = pcall(function()
+                    ch:SetPrimaryPartCFrame(CFrame.new(target + Vector3.new(0,3,0)))
+                end)
+                task.wait(1)
+            end
+        end
+    end
+end
+
+-- AUTO WALK through all CPs
+local autoRunning = false
+local function autoWalk()
+    autoRunning = true
+    statusLbl.Text = "Auto: started"
+    for i, cp in ipairs(checkpoints) do
+        if not autoRunning then break end
+        statusLbl.Text = "Auto: going to CP "..i
+        local ok = walkToPosition(cp, function() return autoRunning end)
+        if ok then
+            lastReachedIndex = i
+            statusLbl.Text = "Arrived CP "..i
+        else
+            statusLbl.Text = "Failed CP "..i.." (skipping)"
+            if RETURN_TO_LAST_ON_FAIL and lastReachedIndex > 0 then
+                -- attempt to move back to last reached, safe recovery
+                walkToPosition(checkpoints[lastReachedIndex], function() return autoRunning end)
+            end
+        end
+        -- wait between CPs a bit to simulate player
+        local t = 0
+        while t < 1 and autoRunning do task.wait(0.5); t = t + 0.5 end
+    end
+    statusLbl.Text = "Auto: finished"
+    autoRunning = false
+end
+
+-- Manual: go to single CP index
+local function manualGo(index)
+    if index < 1 or index > #checkpoints then return end
+    statusLbl.Text = "Manual: going to CP "..index
+    local ok = walkToPosition(checkpoints[index], function() return false end)
+    if ok then
+        lastReachedIndex = index
+        statusLbl.Text = "Manual: arrived CP "..index
+    else
+        statusLbl.Text = "Manual: failed CP "..index
+    end
+end
+
+-- GUI wiring
+startBtn.MouseButton1Click:Connect(function()
+    if not autoRunning then
+        task.spawn(function() autoWalk() end)
+    end
+end)
+stopBtn.MouseButton1Click:Connect(function()
+    autoRunning = false
+    statusLbl.Text = "Stopped"
+end)
+
+-- populate CP buttons
+cpFrame.CanvasSize = UDim2.new(0, 0, 0, #checkpoints * 28)
+for i = 1, #checkpoints do
+    local b = Instance.new("TextButton", cpFrame)
+    b.Size = UDim2.new(1, -12, 0, 24)
+    b.Position = UDim2.new(0, 6, 0, (i-1)*28)
+    b.BackgroundColor3 = Color3.fromRGB(60,60,60)
+    b.TextColor3 = Color3.fromRGB(255,255,255)
+    b.Font = Enum.Font.SourceSans
+    b.Text = "CP "..i
+    b.MouseButton1Click:Connect(function()
+        if not autoRunning then
+            task.spawn(function()
+                manualGo(i)
+            end)
+        end
+    end)
+end
+
+-- periodic fall check
+spawn(function()
+    while true do
+        task.wait(1.5)
+        checkFallRecovery()
+    end
+end)
+
+print("Auto-Walk Plus loaded. Remember: private server testing only.")
